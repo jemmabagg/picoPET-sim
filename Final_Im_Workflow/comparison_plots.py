@@ -95,7 +95,7 @@ if run_evaluation:
                 gt = test_ims_sn[i]
                 for m, rec in (("mlem", mlem_test_sn[i]), ("extra", enhanced[i])):
                     results[noise][m]["ssim"][j, i] = ssim(gt, rec, data_range=data_range[i])
-                    results[noise][m]["nmse"][j, i] = mean_squared_error(gt, rec) / gt_var[i]
+                    results[noise][m]["nmse"][j, i] = np.sum((gt - rec) ** 2) / np.sum(gt ** 2)
                     results[noise][m]["psnr"][j, i] = psnr(gt, rec, data_range=data_range[i])
 
             del model

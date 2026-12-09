@@ -2,15 +2,16 @@ import numpy as np
 from sklearn.model_selection import train_test_split
 from skimage.transform import resize
 import nibabel as nib
-from utils.image_ops import crop_to_square, normalise
+from utils.image_ops import crop_to_square, normalise, sum_normalise
 from skimage.transform import resize, radon, iradon
+from utils.data_augm import augment_dataset
 
 #Setup
 nxd = 182
 theta = np.linspace(0., 180., max(nxd, 180), endpoint=False)
 
 ##Reading in the NRM2018 dataset
-
+ 
 #Loading the files 
 paths = [
     "/scratch/bggjem001/picoPET-sim/PET_data/LondonPride_000101_dynPET.img",
@@ -56,30 +57,39 @@ for p in paths:
             image_cropped = crop_to_square(slice_img)
             image_resized = resize(image_cropped, (nxd,nxd), anti_aliasing=True)
 
-            #Normalise image
-            image_normalised = normalise(image_resized)
-
-            images.append(image_normalised)
-
-            #Generate Sinogram by forward projecting image
-            sino = radon(image_normalised, theta=theta, circle=True)
-
-            sinograms.append(sino)
+            images.append(image_resized)
 
 images = np.array(images)
+
+im_aug, aug_records = augment_dataset(images, n_aug=10, seed=42,
+    max_shift=10,   # largest shift, in pixels, in each of y and x
+    min_shift=2,    # smallest shift that counts as a real shift
+    max_angle=10.0, #rotation 
+    min_angle=2.0,
+)
+
+for im in im_aug:
+    
+    #Generate Sinogram by forward projecting image
+    sino = radon(im, theta=theta, circle=True)
+
+    sinograms.append(sino)
+
 sinograms = np.array(sinograms)
 
+im_aug_sn = np.array([sum_normalise(im) for im in im_aug])
+
 # Split into train, val, and test sets
-X_train, X_temp, y_train, y_temp = train_test_split(sinograms, images, test_size=0.5, random_state=42)
-X_val, X_test, y_val, y_test = train_test_split(X_temp, y_temp, test_size=0.3, random_state=42)
+X_train, X_temp, y_train, y_temp = train_test_split(sinograms, im_aug_sn, test_size=0.3, random_state=42)
+X_val, X_test, y_val, y_test = train_test_split(X_temp, y_temp, test_size=0.5, random_state=42)
 
 print(f"Train: {len(X_train)}, Val: {len(X_val)}, Test: {len(X_test)}")
 
-np.save("/scratch/bggjem001/pet_datasets/datasets/images_train.npy", y_train)
-np.save("/scratch/bggjem001/pet_datasets/datasets/images_val.npy", y_val)
-np.save("/scratch/bggjem001/pet_datasets/datasets/images_test.npy", y_test)
+np.save("/scratch/bggjem001/pet_datasets/datasets/images_train_aug10.npy", y_train)
+np.save("/scratch/bggjem001/pet_datasets/datasets/images_val_aug10.npy", y_val)
+np.save("/scratch/bggjem001/pet_datasets/datasets/images_test_aug10.npy", y_test)
 
-np.save("/scratch/bggjem001/pet_datasets/datasets/sinograms_train.npy", X_train)
-np.save("/scratch/bggjem001/pet_datasets/datasets/sinograms_val.npy", X_val)
-np.save("/scratch/bggjem001/pet_datasets/datasets/sinograms_test.npy", X_test)
+np.save("/scratch/bggjem001/pet_datasets/datasets/sinograms_train_aug10.npy", X_train)
+np.save("/scratch/bggjem001/pet_datasets/datasets/sinograms_val_aug10.npy", X_val)
+np.save("/scratch/bggjem001/pet_datasets/datasets/sinograms_test_aug10.npy", X_test)
 

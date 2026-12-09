@@ -1,4 +1,4 @@
-import numpy as np
+'''import numpy as np
 import torch
 import torch.nn as nn
 import matplotlib.pyplot as plt
@@ -19,10 +19,10 @@ test_ims_sn = np.load(f"{base}/Ryan_Data/truth_blurred_4_182.npy")
 if test_ims_sn.ndim == 2:
     test_ims_sn = test_ims_sn[None, ...]  
 
-'''test_ims_mm = np.array([normalise(im) for im in test_ims_raw])  # for CNN-related ops if needed
+test_ims_mm = np.array([normalise(im) for im in test_ims_raw])  # for CNN-related ops if needed
 
 #Sum-normalised ground truth for metric comparison
-test_ims_sn = np.array([sum_normalise(im) for im in test_ims_mm])'''
+test_ims_sn = np.array([sum_normalise(im) for im in test_ims_mm])
 
 scale = 182*182
 
@@ -174,4 +174,99 @@ for a, (img, title) in zip(ax2, panels):
 fig2.suptitle("Ryan slice: extra-CNN reconstruction")
 plt.tight_layout()
 plt.savefig(f"/scratch/bggjem001/picoPET-sim/Final_Im_Workflow/Plots/ryan_slice_gt_input_output.png", dpi=300, bbox_inches="tight")
-plt.show()
+plt.show()'''
+
+"""
+Diagnostic: does using a global data_range (over the whole stack) inflate SSIM/PSNR
+compared with a per-slice data_range?
+
+Memory-light: arrays are memory-mapped and slices are normalised one at a time,
+so nothing larger than a single 182x182 slice is held in normalised form.
+
+Run from the Final_Im_Workflow directory (so `utils` is importable):
+    python ssim_dr_check.py
+"""
+import numpy as np
+from skimage.metrics import structural_similarity as ssim
+from skimage.metrics import peak_signal_noise_ratio as psnr
+from utils.image_ops import sum_normalise
+
+BASE = "/scratch/bggjem001/pet_datasets/datasets"
+GT_PATH = f"{BASE}/brainweb_data.npy"
+MLEM_PATH = f"{BASE}/mlem18_bw.npy"
+SLICE = 45
+
+gt_all = np.load(GT_PATH, mmap_mode="r")
+mlem_all = np.load(MLEM_PATH, mmap_mode="r")
+print(f"GT stack {gt_all.shape} {gt_all.dtype} | MLEM stack {mlem_all.shape} {mlem_all.dtype}")
+assert gt_all.shape == mlem_all.shape, "GT and MLEM stacks differ in shape"
+
+n = gt_all.shape[0]
+
+
+def norm(im):
+    """Per-slice sum-normalisation, float64 copy; returns None for empty slices."""
+    im = np.asarray(im, dtype=np.float64)
+    s = im.sum()
+    if not np.isfinite(s) or s == 0:
+        return None
+    return sum_normalise(im)
+
+
+# ---------- Pass 1: per-slice data ranges and the global range ----------
+drs = np.full(n, np.nan)
+brain_px = np.zeros(n, dtype=int)
+empty = []
+gmin, gmax = np.inf, -np.inf
+for i in range(n):
+    g = norm(gt_all[i])
+    if g is None:
+        empty.append(i)
+        continue
+    if not np.all(np.isfinite(g)):
+        print(f"  WARNING: non-finite values in normalised GT slice {i}")
+    drs[i] = g.max() - g.min()
+    brain_px[i] = int((gt_all[i] > 0).sum())
+    gmin, gmax = min(gmin, g.min()), max(gmax, g.max())
+
+global_dr = gmax - gmin
+valid = np.where(np.isfinite(drs))[0]
+amax = int(np.nanargmax(drs))
+
+print(f"\nEmpty GT slices (skipped): {len(empty)} {empty[:20]}{' ...' if len(empty) > 20 else ''}")
+print(f"global_dr      = {global_dr:.4e}")
+print(f"dr[{SLICE}]        = {drs[SLICE]:.4e}   (global/slice ratio = {global_dr / drs[SLICE]:.1f}x)")
+print(f"median dr      = {np.nanmedian(drs):.4e}   (global/median ratio = {global_dr / np.nanmedian(drs):.1f}x)")
+print(f"max-dr slice   = {amax}  with {brain_px[amax]} nonzero GT pixels "
+      f"(slice {SLICE} has {brain_px[SLICE]})")
+
+# ---------- Pass 2: SSIM / PSNR with both conventions ----------
+ssim_g, ssim_p, psnr_g, psnr_p = [], [], [], []
+for i in valid:
+    g = norm(gt_all[i])
+    m = norm(mlem_all[i])
+    if m is None:
+        continue
+    ssim_g.append(ssim(g, m, data_range=global_dr))
+    ssim_p.append(ssim(g, m, data_range=drs[i]))
+    psnr_g.append(psnr(g, m, data_range=global_dr))
+    psnr_p.append(psnr(g, m, data_range=drs[i]))
+    if i == SLICE:
+        print(f"\nSlice {SLICE}: SSIM global-dr = {ssim_g[-1]:.4f} | per-slice-dr = {ssim_p[-1]:.4f}")
+        print(f"Slice {SLICE}: PSNR global-dr = {psnr_g[-1]:.2f} | per-slice-dr = {psnr_p[-1]:.2f}")
+
+ssim_g, ssim_p = np.array(ssim_g), np.array(ssim_p)
+psnr_g, psnr_p = np.array(psnr_g), np.array(psnr_p)
+
+print(f"\nOver {len(ssim_p)} slices:")
+print(f"  SSIM global-dr   : mean {ssim_g.mean():.4f}  median {np.median(ssim_g):.4f}")
+print(f"  SSIM per-slice-dr: mean {ssim_p.mean():.4f}  median {np.median(ssim_p):.4f}")
+print(f"  PSNR global-dr   : mean {psnr_g.mean():.2f}  median {np.median(psnr_g):.2f}")
+print(f"  PSNR per-slice-dr: mean {psnr_p.mean():.2f}  median {np.median(psnr_p):.2f}")
+
+# Effect of excluding slices with little brain (bottom quartile of brain pixel count)
+bp = brain_px[valid][: len(ssim_p)]
+thr = np.percentile(bp[bp > 0], 25)
+keep = bp > thr
+print(f"\nExcluding slices with <= {thr:.0f} brain pixels ({(~keep).sum()} slices dropped):")
+print(f"  SSIM per-slice-dr: mean {ssim_p[keep].mean():.4f}  median {np.median(ssim_p[keep]):.4f}")

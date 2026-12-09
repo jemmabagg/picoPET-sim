@@ -1,112 +1,105 @@
 import numpy as np
 import matplotlib.pyplot as plt
 from scipy.optimize import curve_fit
-from skimage.metrics import mean_squared_error
-from skimage.metrics import structural_similarity as ssim
-from skimage.metrics import peak_signal_noise_ratio as psnr
 from skimage.transform import radon
-from utils.mlem import mlem_reco
- 
+
 from utils.noise_fcn import gaussian, scal_func
- 
- 
+
 # Config
 base = "/scratch/bggjem001/pet_datasets"
-sino_index = 0          # which sinogram from the training set to use
-n_bins = 50             # histogram bins for counts-per-bin distribution
- 
-# Note on argument order: utils.noise_fcn.gaussian uses (x, mean, amplitude, std).
-# curve_fit treats the order of p0/bounds as positional matches to that signature.
- 
-# Load one sinogram from the training split
-clean_sinos = np.load(f"{base}/datasets/sinograms_train.npy")
-sino = clean_sinos[sino_index]
- 
-'''# ----- Left plot: counts-per-bin distribution + Gaussian fit -----
- 
+img_path = f"{base}/datasets/Unaugmented/images_test_sn.npy"   # <- your actual filename
+n_angles = 180                                   # <- angles used in generation
+theta = np.linspace(0., 180., n_angles, endpoint=False)
+circle = True                                    # <- radon(circle=...) used in generation
+img_index = 0
+n_bins = 50
+thresh_frac = 0.01      # bins below 1% of max excluded from the fit only
+
+# Forward project one test image
+imgs = np.load(img_path)
+if imgs.ndim == 4:
+    imgs = imgs[:, 0]
+sino = radon(imgs[img_index], theta=theta, circle=circle)
+
+# ----- Left plot: counts-per-bin distribution + Gaussian fit -----
+
 counts_bin = sino.ravel()
-bin_heights, bin_edges = np.histogram(counts_bin, bins=n_bins)
+populated = counts_bin[counts_bin > thresh_frac * counts_bin.max()]
+
+bin_heights, bin_edges = np.histogram(populated, bins=n_bins)
 bin_centres = bin_edges[:-1] + np.diff(bin_edges) / 2
- 
-mask = np.isfinite(bin_heights) & np.isfinite(bin_centres) & (bin_heights > 0)
+
+mask = bin_heights > 0
 x = bin_centres[mask]
 y = bin_heights[mask]
 sigma_w = np.sqrt(y)
-sigma_w[sigma_w == 0] = 1.0
- 
+
 A0 = y.max()
 mu0 = np.average(x, weights=y)
 sigma0 = np.sqrt(np.average((x - mu0) ** 2, weights=y))
-if not np.isfinite(sigma0) or sigma0 <= 0:
-    sigma0 = (x.max() - x.min()) / 6.0
- 
-# gaussian signature is (x, mean, amplitude, standard_deviation)
-p0 = [mu0, A0, sigma0]
-lower = [x.min(), 0, 1e-9]
-upper = [x.max(), np.inf, np.inf]
- 
+
 popt, _ = curve_fit(
     gaussian, x, y,
-    p0=p0,
+    p0=[mu0, A0, sigma0],
     sigma=sigma_w,
     absolute_sigma=True,
-    bounds=(lower, upper),
+    bounds=([x.min(), 0, 1e-9], [x.max(), np.inf, np.inf]),
     maxfev=20000,
 )
- 
+
 mu_fit, A_fit, sigma_fit = popt
-N = mu_fit  # mean counts per bin (peak of Gaussian)
- 
-x_smooth = np.linspace(bin_centres.min(), bin_centres.max(), 500)
+N = mu_fit
+
+# Use the same bin width for the full histogram so the fit overlays correctly
+width = np.diff(bin_edges)[0]
+full_edges = np.arange(0, counts_bin.max() + width, width)
+
+x_smooth = np.linspace(0, counts_bin.max(), 500)
 gauss_curve = gaussian(x_smooth, *popt)
- 
-# ----- Right plot: relative noise (%) vs scaling factor -----
- 
-# Analytic curve: rel_noise (%) = 100 / sqrt(N*x)
-x_at_30 = 100.0**2 / (30.0**2 * N)
-scales = np.linspace(x_at_30, 1.0, 500)
-rel_noise_pct = 100.0 / np.sqrt(N * scales)
- 
-# Overlay points derived via scal_func: pick target noise levels (%),
-# compute the corresponding scaling factor, and plot (x, target).
-# If these sit on the analytic curve, the function is internally consistent.
-target_noise_pct = np.array([3, 5, 10, 15, 20, 25, 30])
-scales_from_func = np.array([scal_func(n, N) for n in target_noise_pct])
- 
+
+# ----- Right plot: relative noise (%) vs expected counts in representative bin -----
+
+Nx = np.linspace((100.0 / 30.0) ** 2, 300, 500)   # 30% down to ~5.8%
+rel_noise_pct = 100.0 / np.sqrt(Nx)
+
+train_levels = np.array([10, 20, 30])
+train_Nx = (100.0 / train_levels) ** 2             # 100, 25, 11.1
+
 # ----- Plot -----
- 
+
 fig, axes = plt.subplots(1, 2, figsize=(12, 4.5))
- 
-# Left
-axes[0].hist(counts_bin, bins=n_bins, edgecolor="none")
-axes[0].plot(x_smooth, gauss_curve, color="orange", linewidth=2, label="Gaussian fit")
-axes[0].set_xlabel("Counts per bin")
+
+# Rescale left panel to expected counts at sigma_rel = 10%
+ref_level = 10
+x_ref = scal_func(ref_level, N)          # = 100 / N
+counts_scaled = counts_bin * x_ref
+edges_scaled = full_edges * x_ref
+xs_scaled = x_smooth * x_ref
+gauss_scaled = gaussian(xs_scaled, mu_fit * x_ref, A_fit, sigma_fit * x_ref)
+
+axes[0].hist(counts_scaled, bins=edges_scaled, edgecolor="none")
+axes[0].plot(xs_scaled, gauss_scaled, color="orange", linewidth=2,
+             label=rf"Gaussian fit, $Nx$ = {mu_fit * x_ref:.0f}")
+axes[0].set_xlabel(rf"Expected counts per bin at $\sigma_{{\mathrm{{rel}}}}$ = {ref_level}%")
 axes[0].set_ylabel("Number of bins")
 axes[0].legend()
- 
+
 # Right
-axes[1].plot(scales, rel_noise_pct, color="tab:blue", linewidth=1.5,
-             label="Analytic: $100/\\sqrt{Nx}$")
-#axes[1].scatter(scales_from_func, target_noise_pct,
-                #color="red", s=40, zorder=3, label="scal_func targets")
-axes[1].set_xlabel("Scaling Factor")
+axes[1].plot(Nx, rel_noise_pct, color="tab:blue", linewidth=1.5,
+             label=r"$100/\sqrt{Nx}$")
+axes[1].scatter(train_Nx, train_levels, color="red", s=40, zorder=3,
+                label="Training noise levels")
+axes[1].set_xlabel(r"Expected counts in representative bin, $Nx$")
 axes[1].set_ylabel("Relative Noise (%)")
-axes[1].set_ylim(0, 30)
+axes[1].set_ylim(0, 32)
+axes[1].set_xlim(0, 300)
 axes[1].legend()
 
- 
 plt.tight_layout()
-plt.savefig(f"{base}/Plots/fig_6_4_regenerated.png", dpi=200)
+plt.savefig(f"{base}/Plots/fig_6_5_regenerated.png", dpi=200)
 plt.show()
- 
-print(f"Fitted mean counts per bin (N): {N:.1f}")
-#print(f"Baseline relative noise (unscaled, x=1): {baseline_pct:.2f}%")
-print("\nscal_func verification:")
-for n, x_val in zip(target_noise_pct, scales_from_func):
-    achieved = 100.0 / np.sqrt(N * x_val)
-    print(f"  target {n}% -> scale {x_val:.4f} -> achieved {achieved:.2f}%")'''
 
-#Getting comparison plot
+'''#Getting comparison plot
 
 im_index = 33
 theta = np.linspace(0., 180., max(182, 180), endpoint=False)
@@ -187,4 +180,4 @@ plt.scatter(angles, ssim_vals)
 plt.xlabel("Number of Projection Angles")
 plt.ylabel("SSIM Score")
 plt.savefig(f"{base}/Plots/ssim_proj_angles.png", dpi=200, bbox_inches="tight")
-plt.show()
+plt.show()'''
